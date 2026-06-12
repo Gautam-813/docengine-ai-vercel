@@ -1,0 +1,699 @@
+'use client';
+
+import { useState, useRef, useCallback } from 'react';
+import { Card, Button, Spinner } from '@/components/ui';
+import { api } from '@/services/api';
+
+// ── Types ──────────────────────────────────────────────────────────────────
+
+interface TextRegion {
+  region_id: number;
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  font_size: string;
+  font_style: string;
+  text_color: string;
+  background_type: string;
+  background_description: string;
+}
+
+interface EditEntry {
+  region_id: number;
+  old_text: string;
+  new_text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  text_color: string;
+}
+
+type EditorStep = 'upload' | 'detect' | 'edit' | 'result';
+
+// ── Step Indicator ─────────────────────────────────────────────────────────
+
+function StepIndicator({ current, steps }: { current: EditorStep; steps: { id: EditorStep; label: string }[] }) {
+  const idx = steps.findIndex((s) => s.id === current);
+  return (
+    <div className="flex items-center gap-2 mb-6">
+      {steps.map((s, i) => (
+        <div key={s.id} className="flex items-center gap-2">
+          <div className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold transition-colors ${
+            i <= idx ? 'bg-primary-600 text-white' : 'bg-slate-200 text-slate-400'
+          }`}>
+            {i + 1}
+          </div>
+          <span className={`text-sm font-medium ${i <= idx ? 'text-primary-700' : 'text-slate-400'}`}>
+            {s.label}
+          </span>
+          {i < steps.length - 1 && <div className={`w-8 h-0.5 ${i < idx ? 'bg-primary-400' : 'bg-slate-200'}`} />}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ── Color Picker ───────────────────────────────────────────────────────────
+
+const COLOR_PRESETS = ['#000000', '#ffffff', '#ff0000', '#00aa00', '#0066ff', '#ff8800', '#8800ff', '#666666'];
+
+function ColorPicker({ value, onChange }: { value: string; onChange: (c: string) => void }) {
+  return (
+    <div className="flex items-center gap-1.5">
+      {COLOR_PRESETS.map((c) => (
+        <button
+          key={c}
+          onClick={() => onChange(c)}
+          className={`w-5 h-5 rounded-full border-2 transition-transform hover:scale-110 ${
+            value === c ? 'border-primary-500 scale-110' : 'border-slate-300'
+          }`}
+          style={{ backgroundColor: c }}
+        />
+      ))}
+      <input
+        type="color"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className="w-5 h-5 rounded cursor-pointer border-0 p-0"
+      />
+    </div>
+  );
+}
+
+// ── Main Page ──────────────────────────────────────────────────────────────
+
+export default function ImageEditorPage() {
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // State
+  const [step, setStep] = useState<EditorStep>('upload');
+  const [originalFile, setOriginalFile] = useState<File | null>(null);
+  const [originalUrl, setOriginalUrl] = useState<string>('');
+  const [imageDimensions, setImageDimensions] = useState({ width: 0, height: 0 });
+  const [textRegions, setTextRegions] = useState<TextRegion[]>([]);
+  const [edits, setEdits] = useState<EditEntry[]>([]);
+  const [resultUrl, setResultUrl] = useState<string>('');
+  const [resultMessage, setResultMessage] = useState('');
+
+  // UI state
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [selectedRegion, setSelectedRegion] = useState<number | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<string | null>(null);
+
+  const steps = [
+    { id: 'upload' as EditorStep, label: 'Upload' },
+    { id: 'detect' as EditorStep, label: 'Detect Text' },
+    { id: 'edit' as EditorStep, label: 'Edit' },
+    { id: 'result' as EditorStep, label: 'Result' },
+  ];
+
+  const reset = useCallback(() => {
+    setStep('upload');
+    setOriginalFile(null);
+    if (originalUrl) URL.revokeObjectURL(originalUrl);
+    setOriginalUrl('');
+    setTextRegions([]);
+    setEdits([]);
+    setResultUrl('');
+    setResultMessage('');
+    setError(null);
+    setSelectedRegion(null);
+    setUploadProgress(null);
+  }, [originalUrl]);
+
+  const handleFileSelect = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    // Validate file type
+    const validTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/tiff', 'image/gif'];
+    if (!validTypes.includes(file.type)) {
+      setError('Unsupported file type. Please upload JPEG, PNG, WebP, TIFF, or GIF.');
+      return;
+    }
+
+    // Validate file size (20MB)
+    if (file.size > 20 * 1024 * 1024) {
+      setError('File too large. Maximum size is 20MB.');
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    setUploadProgress(`Processing ${file.name}...`);
+
+    // Create preview URL
+    if (originalUrl) URL.revokeObjectURL(originalUrl);
+    const url = URL.createObjectURL(file);
+    setOriginalUrl(url);
+    setOriginalFile(file);
+
+    // Get image dimensions
+    const img = new Image();
+    img.onload = () => {
+      setImageDimensions({ width: img.width, height: img.height });
+    };
+    img.src = url;
+
+    // Detect text regions
+    try {
+      const result = await api.detectImageText(file);
+      if (result.has_text && result.text_regions.length > 0) {
+        setTextRegions(result.text_regions);
+        setEdits(result.text_regions.map((r) => ({
+          region_id: r.region_id,
+          old_text: r.text,
+          new_text: r.text,
+          x: r.x,
+          y: r.y,
+          width: r.width,
+          height: r.height,
+          text_color: r.text_color || '#000000',
+        })));
+        setStep('edit');
+        setUploadProgress(`✅ Found ${result.total_regions} text region(s)`);
+      } else {
+        setTextRegions([]);
+        setEdits([]);
+        setStep('edit');
+        setUploadProgress('No text detected. You can still use "Remove Text" on selected areas.');
+      }
+    } catch (err) {
+      const errorMsg = (err as { message?: string })?.message || 'Text detection failed';
+      setError(errorMsg);
+      setUploadProgress(`❌ Detection failed: ${errorMsg}`);
+    } finally {
+      setLoading(false);
+      setTimeout(() => setUploadProgress(null), 3000);
+    }
+  }, [originalUrl]);
+
+  const handleDetectAgain = useCallback(async () => {
+    if (!originalFile) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await api.detectImageText(originalFile);
+      if (result.has_text && result.text_regions.length > 0) {
+        setTextRegions(result.text_regions);
+        setEdits(result.text_regions.map((r) => ({
+          region_id: r.region_id,
+          old_text: r.text,
+          new_text: r.text,
+          x: r.x,
+          y: r.y,
+          width: r.width,
+          height: r.height,
+          text_color: r.text_color || '#000000',
+        })));
+        setUploadProgress(`✅ Re-detected ${result.total_regions} text region(s)`);
+      } else {
+        setTextRegions([]);
+        setEdits([]);
+        setUploadProgress('No text detected.');
+      }
+    } catch (err) {
+      setError((err as { message?: string })?.message || 'Detection failed');
+    } finally {
+      setLoading(false);
+      setTimeout(() => setUploadProgress(null), 3000);
+    }
+  }, [originalFile]);
+
+  const handleEditChange = useCallback((regionId: number, newText: string) => {
+    setEdits((prev) => prev.map((e) =>
+      e.region_id === regionId ? { ...e, new_text: newText } : e
+    ));
+  }, []);
+
+  const handleColorChange = useCallback((regionId: number, color: string) => {
+    setEdits((prev) => prev.map((e) =>
+      e.region_id === regionId ? { ...e, text_color: color } : e
+    ));
+  }, []);
+
+  const handleApplyEdits = useCallback(async () => {
+    if (!originalFile) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const changedEdits = edits.filter((e) => e.new_text !== e.old_text);
+      if (changedEdits.length === 0) {
+        setError('No changes made. Edit the text first.');
+        setLoading(false);
+        return;
+      }
+      const result = await api.editImageText(originalFile, changedEdits);
+      if (result.success && result.image_url) {
+        setResultUrl(result.image_url);
+        setResultMessage(result.message);
+        setStep('result');
+      } else {
+        setError(result.message || 'Editing failed');
+      }
+    } catch (err) {
+      const errorMsg = (err as { message?: string })?.message || 'Edit failed';
+      setError(errorMsg);
+    } finally {
+      setLoading(false);
+    }
+  }, [originalFile, edits]);
+
+  const handleRemoveText = useCallback(async () => {
+    if (!originalFile) return;
+    const selectedRegions = selectedRegion !== null
+      ? edits.filter((e) => e.region_id === selectedRegion)
+      : edits;
+
+    if (selectedRegions.length === 0) {
+      setError('No regions selected to remove text from.');
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    try {
+      const regions = selectedRegions.map((e) => ({
+        x: e.x, y: e.y, width: e.width, height: e.height,
+      }));
+      const result = await api.removeImageText(originalFile, regions);
+      if (result.success && result.image_url) {
+        setResultUrl(result.image_url);
+        setResultMessage(result.message);
+        setStep('result');
+      } else {
+        setError(result.message || 'Text removal failed');
+      }
+    } catch (err) {
+      setError((err as { message?: string })?.message || 'Text removal failed');
+    } finally {
+      setLoading(false);
+    }
+  }, [originalFile, edits, selectedRegion]);
+
+  const handleDownload = useCallback(async () => {
+    if (!resultUrl) return;
+    const token = localStorage.getItem('access_token');
+    try {
+      const response = await fetch(resultUrl, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (response.ok) {
+        const blob = await response.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'edited_image.jpg';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      }
+    } catch {
+      // Fallback: open in new tab
+      window.open(resultUrl, '_blank');
+    }
+  }, [resultUrl]);
+
+  // ── Render image with region overlays ────────────────────────────────────
+
+  const renderImageWithOverlays = () => {
+    if (!originalUrl) return null;
+
+    const iw = imageDimensions.width || 800;
+    const ih = imageDimensions.height || 600;
+    const maxDisplayW = 600;
+    const scale = Math.min(1, maxDisplayW / iw);
+    const displayW = iw * scale;
+    const displayH = ih * scale;
+
+    return (
+      <div className="relative inline-block" style={{ width: displayW, height: displayH }}>
+        <img
+          src={originalUrl}
+          alt="Original"
+          className="max-w-full rounded-lg border border-slate-200"
+          style={{ width: displayW, height: displayH, objectFit: 'contain' }}
+        />
+        {/* Region overlays */}
+        {edits.map((edit) => {
+          const isSelected = selectedRegion === edit.region_id;
+          return (
+            <div
+              key={edit.region_id}
+              onClick={() => setSelectedRegion(isSelected ? null : edit.region_id)}
+              className={`absolute border-2 cursor-pointer transition-all hover:bg-primary-500/20 ${
+                isSelected
+                  ? 'border-primary-500 bg-primary-500/20 shadow-lg shadow-primary-500/30'
+                  : edit.new_text !== edit.old_text
+                  ? 'border-green-400 bg-green-400/10'
+                  : 'border-amber-400 bg-amber-400/10'
+              }`}
+              style={{
+                left: edit.x * scale,
+                top: edit.y * scale,
+                width: Math.max(edit.width * scale, 10),
+                height: Math.max(edit.height * scale, 10),
+              }}
+              title={edit.old_text}
+            >
+              <span className={`absolute -top-5 left-0 text-xs font-bold px-1 rounded ${
+                isSelected ? 'bg-primary-500 text-white' : 'bg-slate-700 text-white'
+              }`}>
+                #{edit.region_id}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  // ── Render ───────────────────────────────────────────────────────────────
+
+  return (
+    <div className="max-w-5xl mx-auto space-y-6">
+      {/* Header */}
+      <div>
+        <h1 className="text-2xl font-bold text-slate-900">Image Text Editor</h1>
+        <p className="text-sm text-slate-500 mt-1">
+          Upload an image, detect text with AI, edit or remove it seamlessly
+        </p>
+      </div>
+
+      <StepIndicator current={step} steps={steps} />
+
+      {/* Progress messages */}
+      {uploadProgress && (
+        <div className={`px-4 py-3 rounded-lg text-sm ${
+          uploadProgress.startsWith('✅')
+            ? 'bg-green-50 text-green-700 border border-green-200'
+            : uploadProgress.startsWith('❌')
+            ? 'bg-red-50 text-red-700 border border-red-200'
+            : 'bg-primary-50 text-primary-700 border border-primary-200'
+        }`}>
+          {uploadProgress}
+        </div>
+      )}
+
+      {/* Step: Upload */}
+      {step === 'upload' && (
+        <Card>
+          <div className="text-center py-12 space-y-4">
+            <div className="w-20 h-20 bg-primary-50 rounded-2xl flex items-center justify-center mx-auto">
+              <svg className="w-10 h-10 text-primary-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
+              </svg>
+            </div>
+            <div>
+              <h2 className="text-xl font-semibold text-slate-900">Upload an Image</h2>
+              <p className="text-sm text-slate-500 mt-1 max-w-md mx-auto">
+                Upload any image containing text — photos of signs, documents, screenshots, scanned pages, etc.
+              </p>
+            </div>
+            <div
+              onClick={() => fileInputRef.current?.click()}
+              className="border-2 border-dashed border-slate-300 rounded-xl px-8 py-10 max-w-lg mx-auto hover:border-primary-400 hover:bg-primary-50/30 cursor-pointer transition-all group"
+            >
+              <svg className="w-12 h-12 mx-auto text-slate-300 group-hover:text-primary-400 transition-colors mb-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+              </svg>
+              <p className="text-sm text-slate-500 group-hover:text-primary-600 transition-colors">
+                Click to upload or drag and drop
+              </p>
+              <p className="text-xs text-slate-400 mt-1">JPEG, PNG, WebP, TIFF, GIF — up to 20MB</p>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp,image/tiff,image/gif"
+                className="hidden"
+                onChange={handleFileSelect}
+                disabled={loading}
+              />
+            </div>
+          </div>
+        </Card>
+      )}
+
+      {/* Step: Edit */}
+      {(step === 'edit' || step === 'detect') && (
+        <div className="grid gap-6 lg:grid-cols-2">
+          {/* Image preview */}
+          <Card className="lg:sticky lg:top-6 self-start">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="font-semibold text-slate-900">Image Preview</h3>
+              {textRegions.length > 0 && (
+                <span className="text-xs text-slate-500 bg-slate-100 px-2 py-0.5 rounded-full">
+                  {edits.filter((e) => e.new_text !== e.old_text).length} modified
+                </span>
+              )}
+            </div>
+            <div className="flex items-center justify-center min-h-[200px] bg-slate-50 rounded-lg p-2">
+              {originalUrl && renderImageWithOverlays()}
+            </div>
+            <p className="text-xs text-slate-400 mt-2 text-center">
+              {selectedRegion !== null
+                ? `Editing region #${selectedRegion} — click again to deselect`
+                : textRegions.length > 0
+                ? 'Click a highlighted region to edit its text or color'
+                : 'No text regions detected'}
+            </p>
+          </Card>
+
+          {/* Edit panel */}
+          <div className="space-y-4">
+            {/* Quick actions */}
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                Change Image
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={handleDetectAgain}
+                loading={loading && step === 'detect'}
+              >
+                Re-detect Text
+              </Button>
+            </div>
+
+            {/* Error */}
+            {error && (
+              <div className="text-sm text-red-600 bg-red-50 border border-red-200 px-4 py-3 rounded-lg">
+                {error}
+              </div>
+            )}
+
+            {/* Edit list */}
+            {edits.length > 0 ? (
+              <div className="space-y-3 max-h-[500px] overflow-y-auto pr-1">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-semibold text-slate-700">
+                    Text Regions ({edits.length})
+                  </h3>
+                  <span className="text-xs text-slate-400">Click on image to select</span>
+                </div>
+                {edits.map((edit, i) => {
+                  const isSelected = selectedRegion === edit.region_id;
+                  const isModified = edit.new_text !== edit.old_text;
+                  return (
+                    <div
+                      key={edit.region_id}
+                      className={`border rounded-xl p-4 transition-all ${
+                        isSelected
+                          ? 'border-primary-400 bg-primary-50/50 shadow-sm'
+                          : isModified
+                          ? 'border-green-200 bg-green-50/30'
+                          : 'border-slate-200 bg-white hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between mb-2">
+                        <div className="flex items-center gap-2">
+                          <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold ${
+                            isSelected ? 'bg-primary-600 text-white' : 'bg-slate-200 text-slate-600'
+                          }`}>{i + 1}</span>
+                          <span className="text-xs font-medium text-slate-500">Region #{edit.region_id}</span>
+                          {isModified && (
+                            <span className="text-xs bg-green-100 text-green-700 px-1.5 py-0.5 rounded font-medium">Edited</span>
+                          )}
+                        </div>
+                        <button
+                          onClick={() => setSelectedRegion(isSelected ? null : edit.region_id)}
+                          className="text-xs text-primary-600 hover:text-primary-700 font-medium"
+                        >
+                          {isSelected ? 'Deselect' : 'Select'}
+                        </button>
+                      </div>
+
+                      {/* Original text */}
+                      <div className="mb-2">
+                        <label className="block text-xs text-slate-400 font-medium mb-0.5">Original:</label>
+                        <div className="text-sm text-slate-600 bg-slate-50 px-2.5 py-1.5 rounded-lg border border-slate-100">
+                          {edit.old_text || '(empty)'}
+                        </div>
+                      </div>
+
+                      {/* New text input */}
+                      <div className="mb-2">
+                        <label className="block text-xs text-slate-400 font-medium mb-0.5">New text:</label>
+                        <input
+                          type="text"
+                          value={edit.new_text}
+                          onChange={(e) => handleEditChange(edit.region_id, e.target.value)}
+                          placeholder="Enter new text..."
+                          className={`w-full px-2.5 py-1.5 text-sm rounded-lg border focus:outline-none focus:ring-2 focus:border-transparent ${
+                            isModified
+                              ? 'border-green-300 focus:ring-green-500'
+                              : 'border-slate-200 focus:ring-primary-500'
+                          }`}
+                        />
+                      </div>
+
+                      {/* Text color */}
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs text-slate-400">Color:</span>
+                        <ColorPicker
+                          value={edit.text_color}
+                          onChange={(c) => handleColorChange(edit.region_id, c)}
+                        />
+                      </div>
+
+                      {/* Coordinates (collapsed) */}
+                      <details className="mt-2">
+                        <summary className="text-xs text-slate-400 cursor-pointer hover:text-slate-600">
+                          Position & size
+                        </summary>
+                        <div className="grid grid-cols-2 gap-1 mt-1 text-xs text-slate-500">
+                          <span>X: {edit.x}px</span>
+                          <span>Y: {edit.y}px</span>
+                          <span>W: {edit.width}px</span>
+                          <span>H: {edit.height}px</span>
+                        </div>
+                      </details>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="text-center py-12 border-2 border-dashed border-slate-200 rounded-xl">
+                <svg className="w-12 h-12 mx-auto text-slate-300 mb-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                </svg>
+                <p className="text-sm text-slate-500">No text regions detected</p>
+                <p className="text-xs text-slate-400 mt-1">Try uploading a different image or click "Re-detect Text"</p>
+              </div>
+            )}
+
+            {/* Action buttons */}
+            <div className="flex gap-3 pt-2">
+              <Button
+                onClick={handleApplyEdits}
+                disabled={loading || edits.filter((e) => e.new_text !== e.old_text).length === 0}
+                loading={loading}
+                className="flex-1"
+              >
+                Apply Text Edits
+              </Button>
+              <Button
+                variant="secondary"
+                onClick={handleRemoveText}
+                disabled={loading || edits.length === 0}
+                loading={loading}
+                className="flex-1"
+              >
+                {selectedRegion !== null ? 'Remove Selected Text' : 'Remove All Text'}
+              </Button>
+            </div>
+
+            <p className="text-xs text-slate-400 text-center">
+              AI will remove the old text using inpainting and render the new text seamlessly
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Step: Result */}
+      {step === 'result' && resultUrl && (
+        <div className="space-y-6">
+          <div className="grid gap-6 lg:grid-cols-2">
+            {/* Before */}
+            <Card>
+              <h3 className="font-semibold text-slate-900 mb-3 flex items-center gap-2">
+                <span className="w-6 h-6 rounded-full bg-slate-200 flex items-center justify-center text-xs font-bold text-slate-500">1</span>
+                Original
+              </h3>
+              <div className="bg-slate-50 rounded-lg p-2 flex items-center justify-center min-h-[200px]">
+                {originalUrl && (
+                  <img src={originalUrl} alt="Original" className="max-w-full max-h-96 rounded object-contain" />
+                )}
+              </div>
+            </Card>
+
+            {/* After */}
+            <Card>
+              <h3 className="font-semibold text-slate-900 mb-3 flex items-center gap-2">
+                <span className="w-6 h-6 rounded-full bg-green-500 flex items-center justify-center text-xs font-bold text-white">2</span>
+                Result
+              </h3>
+              <div className="bg-slate-50 rounded-lg p-2 flex items-center justify-center min-h-[200px]">
+                <img src={resultUrl} alt="Edited" className="max-w-full max-h-96 rounded object-contain" />
+              </div>
+            </Card>
+          </div>
+
+          {/* Result message */}
+          <div className="bg-green-50 border border-green-200 rounded-xl px-6 py-4 flex items-center gap-3">
+            <div className="w-10 h-10 bg-green-100 rounded-full flex items-center justify-center flex-shrink-0">
+              <svg className="w-5 h-5 text-green-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+              </svg>
+            </div>
+            <div>
+              <p className="font-medium text-green-800">{resultMessage}</p>
+              <p className="text-sm text-green-600 mt-0.5">The image has been processed and is ready to download.</p>
+            </div>
+          </div>
+
+          {/* Actions */}
+          <div className="flex gap-3">
+            <Button onClick={handleDownload} className="flex-1">
+              <svg className="w-4 h-4 mr-2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+              </svg>
+              Download Edited Image
+            </Button>
+            <Button variant="secondary" onClick={reset} className="flex-1">
+              Start New Edit
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* Error banner (persistent) */}
+      {error && step !== 'edit' && (
+        <div className="fixed bottom-6 right-6 bg-red-50 border border-red-200 text-red-700 px-5 py-3 rounded-xl shadow-lg max-w-sm z-50 flex items-start gap-3">
+          <svg className="w-5 h-5 flex-shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+          </svg>
+          <div className="flex-1">
+            <p className="text-sm font-medium">Error</p>
+            <p className="text-xs mt-0.5">{error}</p>
+          </div>
+          <button onClick={() => setError(null)} className="text-red-400 hover:text-red-600">
+            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

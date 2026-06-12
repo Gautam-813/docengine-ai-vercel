@@ -1,0 +1,53 @@
+# Dependencies
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Environment
+.env
+.env.local
+.env.production
+backend/.env
+
+# Builds
+.next/
+dist/
+build/
+*.egg-info/
+coverage/
+htmlcov/
+coverage.xml
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Uploads & Storage
+uploads/
+exports/
+temp/
+storage/
+
+# Logs
+*.log
+
+# Test artifacts
+.pytest_cache/
+.coverage
+
+# Docker
+docker-compose.zip
+README.zip
+
+# Python
+*.pyc
+*.pyo
